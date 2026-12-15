@@ -22,6 +22,8 @@ public static class DutyEndpoints
     private static async Task<Results<Created<DutyResponse>, NotFound, Conflict<string>, BadRequest<string>>> Create(
         CreateDutyRequest request, AppDbContext db, CancellationToken ct)
     {
+
+
         // Convert to UTC before creating the duty to avoid timezone issues
         var startUtc = request.StartUtc.ToUniversalTime();
         var endUtc = request.EndUtc.ToUniversalTime();
@@ -37,8 +39,22 @@ public static class DutyEndpoints
             d.StartUtc < endUtc &&
             d.EndUtc > startUtc, ct);
 
+        // Check if the duty overlaps an existing one
         if (overlaps)
             return TypedResults.Conflict("This duty overlaps an existing one.");
+
+        var memberDuties = db.Duties.Where(d => d.CrewMemberId == request.CrewMemberId);
+        var previousEnd = await memberDuties
+            .Where(d => d.EndUtc <= startUtc)
+            .MaxAsync(d => (DateTimeOffset?)d.EndUtc, ct);
+
+        var nextStart = await memberDuties
+            .Where(d => d.StartUtc >= endUtc)
+            .MinAsync(d => (DateTimeOffset?)d.StartUtc, ct);
+
+        if ((previousEnd is not null && !RestRule.HasEnoughRest(previousEnd.Value, startUtc)) ||
+            (nextStart is not null && !RestRule.HasEnoughRest(endUtc, nextStart.Value)))
+            return TypedResults.Conflict("Minimum rest of 12 hours is not respected.");
 
         var duty = new Duty
         {
