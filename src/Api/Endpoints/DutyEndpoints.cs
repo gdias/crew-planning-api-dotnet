@@ -22,7 +22,11 @@ public static class DutyEndpoints
     private static async Task<Results<Created<DutyResponse>, NotFound, Conflict<string>, BadRequest<string>>> Create(
         CreateDutyRequest request, AppDbContext db, CancellationToken ct)
     {
-        if (request.EndUtc <= request.StartUtc)
+        // Convert to UTC before creating the duty to avoid timezone issues
+        var startUtc = request.StartUtc.ToUniversalTime();
+        var endUtc = request.EndUtc.ToUniversalTime();
+
+        if (endUtc <= startUtc)
             return TypedResults.BadRequest("EndUtc must be after StartUtc.");
 
         if (!await db.CrewMembers.AnyAsync(c => c.Id == request.CrewMemberId, ct))
@@ -30,8 +34,8 @@ public static class DutyEndpoints
 
         var overlaps = await db.Duties.AnyAsync(d =>
             d.CrewMemberId == request.CrewMemberId &&
-            d.StartUtc < request.EndUtc &&
-            d.EndUtc > request.StartUtc, ct);
+            d.StartUtc < endUtc &&
+            d.EndUtc > startUtc, ct);
 
         if (overlaps)
             return TypedResults.Conflict("This duty overlaps an existing one.");
@@ -41,8 +45,8 @@ public static class DutyEndpoints
             CrewMemberId = request.CrewMemberId,
             Type = request.Type,
             Reference = request.Reference,
-            StartUtc = request.StartUtc,
-            EndUtc = request.EndUtc
+            StartUtc = startUtc,
+            EndUtc = endUtc
         };
 
         db.Duties.Add(duty);
@@ -55,10 +59,14 @@ public static class DutyEndpoints
         int crewMemberId, DateTimeOffset? from, DateTimeOffset? to,
         AppDbContext db, CancellationToken ct)
     {
+        // Convert to UTC before querying the database to avoid timezone issues when comparing dates
+        var fromUtc = from?.ToUniversalTime();
+        var toUtc = to?.ToUniversalTime();
+
         var query = db.Duties.AsNoTracking().Where(d => d.CrewMemberId == crewMemberId);
 
-        if (from is not null) query = query.Where(d => d.EndUtc > from);
-        if (to is not null) query = query.Where(d => d.StartUtc < to);
+        if (fromUtc is not null) query = query.Where(d => d.EndUtc > fromUtc);
+        if (toUtc is not null) query = query.Where(d => d.StartUtc < toUtc);
 
         var items = await query
             .OrderBy(d => d.StartUtc)
