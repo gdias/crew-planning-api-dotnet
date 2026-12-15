@@ -1,0 +1,39 @@
+services:
+  api:
+    build:
+      context: .
+      target: dev
+    command: dotnet watch run --project src/Api --no-launch-profile
+    ports:
+      - "127.0.0.1:5080:8080"
+    volumes:
+      - .:/app
+      - api-bin:/app/src/Api/bin
+      - api-obj:/app/src/Api/obj
+      - nuget-cache:/root/.nuget/packages
+    environment:
+      ConnectionStrings__Default: Host=db;Database=app;Username=postgres;Password=postgres
+      ASPNETCORE_URLS: http://+:8080
+      ASPNETCORE_ENVIRONMENT: Development
+      DOTNET_USE_POLLING_FILE_WATCHER: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: app
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d app"]
+      interval: 3s
+      retries: 10
+
+volumes:
+  api-bin:
+  api-obj:
+  nuget-cache:
+  pgdata:
