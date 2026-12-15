@@ -1,22 +1,90 @@
-# API C# depuis zéro — apprentissage .NET
+# Crew planning API — learn .NET
 
-Petit projet d’API web en **ASP.NET Core** (.NET 10), pensé pour apprendre les bases du stack Microsoft côté serveur : hébergement HTTP, modèle de domaine, accès aux données avec Entity Framework Core, et exécution en conteneur.
+[![CI](https://github.com/gdias/crew-planning-api-dotnet/actions/workflows/ci.yml/badge.svg)](https://github.com/gdias/crew-planning-api-dotnet/actions/workflows/ci.yml)
 
-Le fil conducteur est un **planning d’équipage** (membres d’équipage et leurs **duties** : vols, standby, formation, etc.) — un domaine simple à visualiser, avec des relations et des contraintes réalistes (dates, clés étrangères, index).
+Petite API web en **ASP.NET Core** (.NET 10), écrite pour apprendre les bases de .NET côté serveur : création d’endpoints HTTP, modèle de domaine, accès aux données avec Entity Framework Core, tests et exécution en conteneur.
 
----
+Le fil conducteur est un **planning d’équipage** : des membres d’équipage et leurs **duties** (vols, standby, formation, etc.). Le domaine est simple à visualiser, avec des contraintes réalistes sur les dates.
 
-## Principe de l’API
+L’idée n’est pas de livrer un produit fini, mais d'explorer les principes de fonctionnement à l'aide d'une API que l'on pourrait utiliser à l'aide d'un front.
 
-L’application expose des **endpoints HTTP** (API « minimal » : routes déclarées directement dans `Program.cs`). Le client envoie des requêtes JSON, le serveur répond après éventuelle lecture ou écriture en base PostgreSQL.
+## Démarrage rapide
+
+Seul [Docker](https://www.docker.com/) avec Docker Compose est nécessaire.
+
+```bash
+git clone https://github.com/gdias/crew-planning-api-dotnet.git
+cd crew-planning-api-dotnet
+docker compose up -d --build
+```
+
+Au premier lancement, créer les tables :
+
+```bash
+docker compose exec api dotnet ef database update --project src/Api
+```
+
+L’API écoute sur [http://127.0.0.1:5080](http://127.0.0.1:5080). Créer un membre, puis lui affecter un service :
+
+```bash
+curl -i -X POST http://127.0.0.1:5080/crew-members \
+  -H "Content-Type: application/json" \
+  -d '{"firstName":"Anna","lastName":"Martin","role":"Pilot"}'
+
+# crewMemberId : l'id renvoyé par la requête précédente (ex:1)
+curl -i -X POST http://127.0.0.1:5080/duties \
+  -H "Content-Type: application/json" \
+  -d '{"crewMemberId":1,"type":"Flight","reference":"AF1234","startUtc":"2026-12-16T08:00:00Z","endUtc":"2026-12-16T12:00:00Z"}'
+```
+
+### Tests
+
+```bash
+docker compose exec api dotnet test tests/Api.Tests
+```
+
+### Nouvelle migration
+
+Après une modification du modèle de données :
+
+```bash
+docker compose exec api dotnet ef migrations add [NomDeLaMigration] --project src/Api
+docker compose exec api dotnet ef database update --project src/Api
+```
+
+## Endpoints
+
+| Méthode | Route                                 | Rôle                                                         | Réponses                   |
+| ------- | ------------------------------------- | ------------------------------------------------------------ | -------------------------- |
+| `GET`   | `/crew-members`                       | Lister les membres                                           | `200`                      |
+| `GET`   | `/crew-members/{id}`                  | Lire un membre                                               | `200`, `404`               |
+| `POST`  | `/crew-members`                       | Créer un membre                                              | `201`                      |
+| `GET`   | `/crew-members/{crewMemberId}/duties` | Planning d’un membre, filtrable par période (`from` et `to`) | `200`                      |
+| `POST`  | `/duties`                             | Planifier un service                                         | `201`, `400`, `404`, `409` |
+
+En développement, la description OpenAPI est disponible sur `/openapi/v1.json`.
+
+## Règles métier
+
+À la création d’un service (/duties) :
+
+- la fin doit être postérieure au début (`400`) ;
+- deux services d’un même membre ne peuvent pas se chevaucher (`409`) ;
+- un membre doit avoir **au moins 12 h de repos** avec le service précédent et avec le suivant (`409`).
+
+> La règle de repos est volontairement simplifiée
+
+Les dates sont acceptées avec n’importe quel fuseau, puis converties et stockées en UTC.
+
+## Architecture
 
 ```text
-Client (react / curl)
-        │  HTTP
+Interface Client (Next.js / React / curl)
+        │  HTTP + JSON
         ▼
 ┌───────────────────┐
-│  ASP.NET Core     │  ← Program.cs, pipeline (HTTPS, OpenAPI en dev)
-│  (src/Api)        │
+│  ASP.NET Core     │  ← Program.cs : services et démarrage
+│  (src/Api)        │  ← Endpoints/ : routes et handlers
 └─────────┬─────────┘
           │  EF Core
           ▼
@@ -25,109 +93,39 @@ Client (react / curl)
 └───────────────────┘
 ```
 
-### Modèle métier (`src/Api/Domain`)
+### Modèle métier
 
 | Entité       | Rôle                                                                                                                  |
 | ------------ | --------------------------------------------------------------------------------------------------------------------- |
 | `CrewMember` | Personne de l’équipage : prénom, nom, rôle (pilote, PNC, etc.).                                                       |
 | `Duty`       | Créneau planifié pour un membre : type (Flight, Standby, Training…), référence (ex. numéro de vol), début/fin en UTC. |
 
-Un membre a **plusieurs** duties ; la suppression d’un membre peut supprimer ses duties (cascade configurée dans le contexte EF).
+Un membre a **plusieurs** duties. Supprimer un membre en base supprime aussi ses duties (cascade).
 
-### Couche données (`src/Api/Data`)
+## Choix techniques
 
-`AppDbContext` mappe les entités vers PostgreSQL : longueurs max des champs, relation one-to-many, index `(CrewMemberId, StartUtc)` pour les requêtes de planning, contrainte SQL `EndUtc > StartUtc`.
+- **Docker** : pas de SDK à installer sur le Mac, et un environnement facile à reproduire.
+- **Port 5080** : évite le port 5000, utilisé par AirPlay sur macOS. Le port reste 8080 à l’intérieur du conteneur, sans conflit avec d’éventuelles applications locales.
+- **`dotnet watch`** : proche de ce que l’on connaît avec Node.js, il recompile et relance l’API à chaque modification. Le polling force la détection des changements depuis le conteneur, et l’API redémarre seule quand le rechargement à chaud est impossible.
+- **Volumes nommés pour `bin/` et `obj/` de l’API** : les artefacts générés sous Linux restent isolés des fichiers du Mac, et le bind mount n’est pas ralenti par de nombreux petits fichiers.
+- **Volume de cache NuGet** : comme le cache npm, il évite de retélécharger les paquets quand le conteneur est recréé.
+- **GitHub Actions** : compile l’API et lance les tests à chaque push sur `main` et à chaque pull request.
 
-### État actuel du code
+La base n’est accessible que depuis le réseau interne de Compose (`Host=db`). Les identifiants `postgres` / `postgres` ne servent qu’au développement.
 
-- **En place** : projet Web, OpenAPI en développement, modèle + `DbContext`, Docker Compose (API + Postgres), `dotnet watch` pour le rechargement à chaud.
-- **Point d’entrée de test** : `GET /sayHello/{name}` — vérifie que l’hôte répond.
-- **À brancher ensuite** (objectifs d’apprentissage typiques) : enregistrer `AppDbContext` dans l’injection de dépendances, chaîne de connexion, migrations EF, puis CRUD ou endpoints de planning (lister les duties d’un membre sur une période, etc.).
+## Notions .NET abordées
 
----
+1. **ASP.NET Core** : `WebApplication`, injection de dépendances, variables d’environnement.
+2. **Minimal APIs** : groupes de routes, handlers, réponses typées avec `TypedResults`.
+3. **OpenAPI** : description générée en développement (`MapOpenApi`).
+4. **Entity Framework Core** : `DbContext`, configuration fluent, relations, index, migrations, exécution différée des requêtes.
+5. **PostgreSQL avec Npgsql** : `timestamptz` et dates en UTC.
+6. **xUnit** : tests paramétrés avec `[Theory]` et `[InlineData]`.
+7. **C# moderne** : types nullables, `required`, records, expressions de collection (`[]`), constructeurs primaires.
 
-## Apprentissage (.NET)
+## Prochaines étapes
 
-Ce dépôt sert de terrain de jeu pour comprendre, pas à pas :
-
-1. **ASP.NET Core** — `WebApplication`, middleware, variables d’environnement, profils de lancement.
-2. **Minimal APIs** — routes et handlers légers, nommage d’endpoints, évolution vers une vraie surface REST.
-3. **OpenAPI** — documentation générée en dev (`MapOpenApi`).
-4. **Entity Framework Core** — `DbContext`, configuration fluent, relations, contraintes et index ; outil `dotnet-ef` (installé dans l’image Docker dev).
-5. **PostgreSQL avec Npgsql** — provider EF, chaîne `ConnectionStrings__Default` via Compose.
-6. **Docker** — image multi-étapes (`dev` / `build` / `prod`), volumes pour ne pas polluer `bin/`/`obj/` sur la machine hôte, healthcheck de la base.
-7. **Bonnes pratiques C# modernes** — nullable, `required`, collections primaires (`[]`), primary constructors sur le `DbContext`.
-
-L’idée n’est pas de livrer un produit fini, mais de **relier chaque fichier à un concept .NET** en l’étendant progressivement.
-
----
-
-## Prérequis
-
-- [.NET 10 SDK](https://dotnet.microsoft.com/download) (pour lancer hors Docker).
-- [Docker](https://www.docker.com/) et Docker Compose (recommandé pour l’environnement complet avec Postgres).
-
----
-
-### Choix techniques et orientation
-
-- L'utilisation de Docker permet d'éviter un SDK sur mac et permet de placer le code dans un environnement reproductible facilement
-- Le port 5080, permet d'éviter le port 5000 utilisé sur MacOS par AirPlay, le port reste 8080 en interne et de rentre pas en conflit avec d'éventuels applications locales.
-- Build automatisés via `dotnet watch` : proche de ce que l'on connait dans les environnements Node.js, le watcher permet de rebuild et restart l'api et évite des décalages entre compilations à des modications de code. Le polling du watcher force la détection des changements.
-- Des volumes nommés pour /bin & /obj : les artefacts sont générés sous Linux, donc isolés des fichiers du Mac, et on évite de ralentir le bind mount avec des milliers de petits fichiers à chaque build.
-- Github action permet de build et de déclencher la CI à chaque push
-- A volume de cache pour nuget (à l'image de npm) pour éviter de retélécharger les paquets à chaque rebuild de l'image
-
----
-
-## Démarrage rapide
-
-### Avec Docker Compose (recommandé)
-
-Depuis la racine du dépôt :
-
-```bash
-git clone https://github.com/gdias/crew-planning-api-dotnet.git .
-docker compose up --build
-```
-
-- API : [http://127.0.0.1:5080](http://127.0.0.1:5080)
-- Exemple : `curl http://127.0.0.1:5080/sayHello/Guillaume`
-- Les modifications du code sous `src/Api` sont prises en compte via `dotnet watch`.
-
-La base écoute sur le réseau interne Compose (`Host=db`). Identifiants de développement : base `app`, utilisateur/mot de passe `postgres`.
-
-### Migrations EF (une fois le `DbContext` enregistré dans `Program.cs`)
-
-Dans le conteneur dev ou avec le SDK local :
-
-```bash
-dotnet ef migrations add InitialCreate --project src/Api
-dotnet ef database update --project src/Api
-```
-
----
-
-## Structure du dépôt
-
-```text
-csharp-api-from-scratch/
-├── compose.yaml          # API (watch) + PostgreSQL
-├── Dockerfile            # cibles dev, build, prod
-├── README.md
-└── src/Api/
-    ├── Program.cs        # point d’entrée et routes
-    ├── Domain/           # entités métier
-    ├── Data/             # AppDbContext
-    ├── Api.http          # requêtes HTTP d’exemple (à aligner sur vos URLs)
-    └── appsettings*.json
-```
-
----
-
-## Prochaines étapes suggérées
-
-- Enregistrer `AddDbContext<AppDbContext>` et appliquer les migrations.
-- Remplacer ou compléter `/sayHello` par des endpoints métier (membres, duties, filtres par dates).
-- Valider les entrées (durée positive, chevauchements éventuels) et renvoyer des codes HTTP appropriés.
-- Tester avec `Api.http` ou la UI OpenAPI en développement.
+- Compléter le CRUD : `PUT`, `DELETE` et `GET /duties/{id}`.
+- Valider les champs en entrée (présence, longueur) pour renvoyer un `400` clair.
+- Gérer les accès concurrents : deux requêtes simultanées peuvent aujourd’hui créer des services qui se chevauchent.
+- Ajouter des tests d’intégration sur les endpoints.
