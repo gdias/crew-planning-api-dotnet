@@ -22,39 +22,31 @@ public static class DutyEndpoints
     private static async Task<Results<Created<DutyResponse>, NotFound, Conflict<string>, BadRequest<string>>> Create(
         CreateDutyRequest request, AppDbContext db, CancellationToken ct)
     {
-
-
-        // Convert to UTC before creating the duty to avoid timezone issues
         var startUtc = request.StartUtc.ToUniversalTime();
         var endUtc = request.EndUtc.ToUniversalTime();
 
         if (endUtc <= startUtc)
-            return TypedResults.BadRequest("EndUtc must be after StartUtc.");
+            return TypedResults.BadRequest("la fin d'un service doit être après le début");
 
         if (!await db.CrewMembers.AnyAsync(c => c.Id == request.CrewMemberId, ct))
             return TypedResults.NotFound();
 
-        var overlaps = await db.Duties.AnyAsync(d =>
-            d.CrewMemberId == request.CrewMemberId &&
-            d.StartUtc < endUtc &&
-            d.EndUtc > startUtc, ct);
-
         // Check if the duty overlaps an existing one
-        if (overlaps)
-            return TypedResults.Conflict("This duty overlaps an existing one.");
+        var from = startUtc - RestRule.MinimumRest;
+        var to = endUtc + RestRule.MinimumRest;
 
-        var memberDuties = db.Duties.Where(d => d.CrewMemberId == request.CrewMemberId);
-        var previousEnd = await memberDuties
-            .Where(d => d.EndUtc <= startUtc)
-            .MaxAsync(d => (DateTimeOffset?)d.EndUtc, ct);
+        var nearbyDuties = await db.Duties.AsNoTracking()
+            .Where(d => d.CrewMemberId == request.CrewMemberId && d.EndUtc > from && d.StartUtc < to)
+            .ToListAsync(ct);
 
-        var nextStart = await memberDuties
-            .Where(d => d.StartUtc >= endUtc)
-            .MinAsync(d => (DateTimeOffset?)d.StartUtc, ct);
-
-        if ((previousEnd is not null && !RestRule.HasEnoughRest(previousEnd.Value, startUtc)) ||
-            (nextStart is not null && !RestRule.HasEnoughRest(endUtc, nextStart.Value)))
-            return TypedResults.Conflict("Minimum rest of 12 hours is not respected.");
+        switch (DutySchedule.Check(startUtc, endUtc, nearbyDuties))
+        {
+            case ScheduleConflict.Overlap:
+                return TypedResults.Conflict("Ce service chevauche un service existant");
+            case ScheduleConflict.InsufficientRest:
+               return TypedResults.Conflict(
+    $"Le repos minimum de {RestRule.MinimumRest.TotalHours} heures n'est pas respecté");
+        }
 
         var duty = new Duty
         {
@@ -75,7 +67,7 @@ public static class DutyEndpoints
         int crewMemberId, DateTimeOffset? from, DateTimeOffset? to,
         AppDbContext db, CancellationToken ct)
     {
-        // Convert to UTC before querying the database to avoid timezone issues when comparing dates
+        // Convertir les dates en UTC pour éviter les problèmes de timezone
         var fromUtc = from?.ToUniversalTime();
         var toUtc = to?.ToUniversalTime();
 
